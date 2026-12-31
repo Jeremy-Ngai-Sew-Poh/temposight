@@ -9,232 +9,8 @@ dotenv.config();
 const app = express();
 const PORT = 3000;
 
-// Enforce a 30mb JSON envelope (accommodates two 10 MB files base64-encoded + metadata)
-app.use(express.json({ limit: "30mb" }));
-
-// Clean HTTP 413 JSON response when Express rejects an oversized request body
-app.use((err: any, _req: express.Request, res: express.Response, next: express.NextFunction) => {
-  if (err?.type === "entity.too.large" || err?.status === 413) {
-    return res.status(413).json({
-      error: "Uploaded files are too large. Maximum allowed size is 10 MB per file.",
-    });
-  }
-  next(err);
-});
-
-const MAX_FILE_BYTES = 10 * 1024 * 1024; // 10 MB max per image or audio file
-const REMOTE_FETCH_TIMEOUT_MS = 15_000;
-const REMOTE_CACHE_TTL_MS = 15 * 60 * 1000;
-const REMOTE_CACHE_MAX_ENTRIES = 12;
-const PRIMARY_FIRST_TOKEN_TIMEOUT_MS = 60_000;
-const PRIMARY_TOTAL_TIMEOUT_MS = 120_000;
-const FALLBACK_FIRST_TOKEN_TIMEOUT_MS = 25_000;
-const FALLBACK_TOTAL_TIMEOUT_MS = 60_000;
-const SSE_HEARTBEAT_MS = 8_000;
-
-const PRIMARY_MODEL = "gemini-helium";
-const FALLBACK_MODEL = "gemini-3.5-flash-lite";
-
-class PayloadTooLargeError extends Error {
-  status = 413;
-  constructor(message: string) {
-    super(message);
-    this.name = "PayloadTooLargeError";
-  }
-}
-
-interface CachedAsset {
-  base64: string;
-  bytes: number;
-  expiresAt: number;
-}
-
-const remoteAssetCache = new Map<string, CachedAsset>();
-
-function normalizeAssetUrl(inputStr: string): string {
-  let targetUrl = inputStr.trim();
-  if (targetUrl.includes("github.com") && targetUrl.includes("/blob/")) {
-    targetUrl = targetUrl
-      .replace("https://github.com/", "https://raw.githubusercontent.com/")
-      .replace("/blob/", "/");
-  }
-  return targetUrl;
-}
-
-function isRemoteUrl(inputStr: string): boolean {
-  const normalized = normalizeAssetUrl(inputStr);
-  return normalized.startsWith("http://") || normalized.startsWith("https://");
-}
-
-function extractRawBase64(inputStr: string): string {
-  const base64Marker = ";base64,";
-  if (inputStr.includes(base64Marker)) {
-    return inputStr.split(base64Marker)[1];
-  }
-  const commaIndex = inputStr.indexOf(",");
-  if (commaIndex !== -1 && inputStr.startsWith("data:")) {
-    return inputStr.substring(commaIndex + 1);
-  }
-  return inputStr;
-}
-
-function estimateBase64Bytes(base64Str: string): number {
-  const cleaned = base64Str.trim();
-  if (!cleaned) return 0;
-  const padding = cleaned.endsWith("==") ? 2 : cleaned.endsWith("=") ? 1 : 0;
-  return Math.max(0, Math.floor((cleaned.length * 3) / 4) - padding);
-}
-
-function sanitizeMimeType(mimeStr: string): string {
-  if (!mimeStr) return "";
-  let currentMime = mimeStr;
-  if (mimeStr.startsWith("data:")) {
-    const semiIndex = mimeStr.indexOf(";");
-    if (semiIndex !== -1) {
-      currentMime = mimeStr.substring(5, semiIndex);
-    } else {
-      const commaIndex = mimeStr.indexOf(",");
-      if (commaIndex !== -1) {
-        currentMime = mimeStr.substring(5, commaIndex);
-      }
-    }
-  }
-  return currentMime.split(";")[0].trim();
-}
-
-function pruneRemoteCache(): void {
-  const now = Date.now();
-  for (const [key, entry] of remoteAssetCache.entries()) {
-    if (entry.expiresAt <= now) {
-      remoteAssetCache.delete(key);
-    }
-  }
-  while (remoteAssetCache.size >= REMOTE_CACHE_MAX_ENTRIES) {
-    const oldestKey = remoteAssetCache.keys().next().value;
-    if (oldestKey === undefined) break;
-    remoteAssetCache.delete(oldestKey);
-  }
-}
-
-async function resolveBase64(
-  inputStr: string,
-  label: string,
-  parentSignal?: AbortSignal
-): Promise<{ base64: string; bytes: number }> {
-  if (!inputStr) return { base64: "", bytes: 0 };
-
-  const normalized = normalizeAssetUrl(inputStr);
-  if (normalized.startsWith("http://") || normalized.startsWith("https://")) {
-    const cached = remoteAssetCache.get(normalized);
-    if (cached && cached.expiresAt > Date.now()) {
-      // Refresh LRU position
-      remoteAssetCache.delete(normalized);
-      remoteAssetCache.set(normalized, cached);
-      return { base64: cached.base64, bytes: cached.bytes };
-    }
-
-    const fetchController = new AbortController();
-    const timeoutId = setTimeout(() => fetchController.abort(), REMOTE_FETCH_TIMEOUT_MS);
-    const onParentAbort = () => fetchController.abort();
-    parentSignal?.addEventListener("abort", onParentAbort, { once: true });
-
-    try {
-      const fetchRes = await fetch(normalized, { signal: fetchController.signal });
-      if (!fetchRes.ok) {
-        throw new Error(`Failed to fetch remote ${label} (HTTP ${fetchRes.status}).`);
-      }
-
-      const contentLengthHeader = fetchRes.headers.get("content-length");
-      if (contentLengthHeader) {
-        const declaredSize = parseInt(contentLengthHeader, 10);
-        if (!Number.isNaN(declaredSize) && declaredSize > MAX_FILE_BYTES) {
-          throw new PayloadTooLargeError(
-            `The ${label} file exceeds the 10 MB maximum size limit (${(declaredSize / (1024 * 1024)).toFixed(1)} MB).`
-          );
-        }
-      }
-
-      const arrayBuf = await fetchRes.arrayBuffer();
-      if (arrayBuf.byteLength > MAX_FILE_BYTES) {
-        throw new PayloadTooLargeError(
-          `The ${label} file exceeds the 10 MB maximum size limit (${(arrayBuf.byteLength / (1024 * 1024)).toFixed(1)} MB).`
-        );
-      }
-
-      const base64 = Buffer.from(arrayBuf).toString("base64");
-      pruneRemoteCache();
-      remoteAssetCache.set(normalized, {
-        base64,
-        bytes: arrayBuf.byteLength,
-        expiresAt: Date.now() + REMOTE_CACHE_TTL_MS,
-      });
-
-      return { base64, bytes: arrayBuf.byteLength };
-    } catch (fetchErr: any) {
-      if (fetchErr instanceof PayloadTooLargeError) {
-        throw fetchErr;
-      }
-      if (parentSignal?.aborted) {
-        throw new DOMException("Client aborted request", "AbortError");
-      }
-      if (fetchErr?.name === "AbortError") {
-        throw new Error(`Timed out downloading the ${label} file. Please try again.`);
-      }
-      throw new Error(fetchErr?.message || `Failed to load remote ${label} file.`);
-    } finally {
-      clearTimeout(timeoutId);
-      parentSignal?.removeEventListener("abort", onParentAbort);
-    }
-  }
-
-  const rawBase64 = extractRawBase64(inputStr);
-  const bytes = estimateBase64Bytes(rawBase64);
-  if (bytes > MAX_FILE_BYTES) {
-    throw new PayloadTooLargeError(
-      `The ${label} file exceeds the 10 MB maximum size limit (${(bytes / (1024 * 1024)).toFixed(1)} MB).`
-    );
-  }
-  return { base64: rawBase64, bytes };
-}
-
-function classifyAnalysisError(err: any): { message: string; retryable: boolean } {
-  if (err instanceof PayloadTooLargeError || err?.status === 413) {
-    return {
-      message: err.message || "Uploaded file exceeds the 10 MB maximum size limit.",
-      retryable: false,
-    };
-  }
-  const raw = String(err?.message || err || "");
-  const lower = raw.toLowerCase();
-  if (lower.includes("api key") || lower.includes("permission") || lower.includes("403")) {
-    return {
-      message: "Analysis service authentication failed. Please check server configuration.",
-      retryable: false,
-    };
-  }
-  if (lower.includes("quota") || lower.includes("rate limit") || lower.includes("429")) {
-    return {
-      message: "The analysis service is temporarily busy due to high demand. Please try again in a moment.",
-      retryable: true,
-    };
-  }
-  if (lower.includes("timed out") || lower.includes("timeout") || lower.includes("stall")) {
-    return {
-      message: "The analysis took too long to respond. Try a shorter audio clip or click Try Again.",
-      retryable: true,
-    };
-  }
-  if (lower.includes("unsupported") || lower.includes("invalid") || lower.includes("400")) {
-    return {
-      message: "The uploaded image or audio format could not be processed. Please try PNG/JPG sheet music or MP3/WAV audio.",
-      retryable: false,
-    };
-  }
-  return {
-    message: raw || "An error occurred during score analysis. Please try again.",
-    retryable: true,
-  };
-}
+// Increase request limit for base64 image uploads
+app.use(express.json({ limit: "50mb" }));
 
 // Initialize GoogleGenAI SDK safely
 let ai: GoogleGenAI | null = null;
@@ -256,121 +32,97 @@ function getGeminiClient(): GoogleGenAI {
   return ai;
 }
 
-// Diagnostic API Endpoint (SSE Streaming)
+// Diagnostic API Endpoint
 app.post("/api/analyze", async (req, res) => {
-  const {
-    image,
-    mimeType,
-    audio,
-    audioMimeType,
-    difficulty = "beginner",
-    pieceTitle = "",
-    composer = "",
-    genre = "",
-    expectedKey = "",
-  } = req.body || {};
-
-  if (!image || !mimeType || typeof image !== "string" || typeof mimeType !== "string") {
-    return res.status(400).json({ error: "Missing image payload or mimeType." });
-  }
-
-  // Validate local (non-URL) payload sizes BEFORE flushing SSE headers so HTTP 413 can be returned cleanly
-  if (!isRemoteUrl(image)) {
-    const imgBytes = estimateBase64Bytes(extractRawBase64(image));
-    if (imgBytes > MAX_FILE_BYTES) {
-      return res.status(413).json({
-        error: `The sheet music image exceeds the 10 MB maximum size limit (${(imgBytes / (1024 * 1024)).toFixed(1)} MB).`,
-      });
-    }
-  }
-
-  const hasAudio = Boolean(audio && audioMimeType && typeof audio === "string" && typeof audioMimeType === "string");
-  if (hasAudio && !isRemoteUrl(audio)) {
-    const audBytes = estimateBase64Bytes(extractRawBase64(audio));
-    if (audBytes > MAX_FILE_BYTES) {
-      return res.status(413).json({
-        error: `The audio file exceeds the 10 MB maximum size limit (${(audBytes / (1024 * 1024)).toFixed(1)} MB).`,
-      });
-    }
-  }
-
-  // Establish SSE headers immediately to prevent reverse-proxy 504 idle timeouts
-  res.status(200);
-  res.setHeader("Content-Type", "text/event-stream; charset=utf-8");
-  res.setHeader("Cache-Control", "no-cache, no-transform");
-  res.setHeader("Connection", "keep-alive");
-  res.setHeader("X-Accel-Buffering", "no");
-  res.flushHeaders();
-
-  let clientAborted = false;
-  const requestAbortController = new AbortController();
-
-  // IMPORTANT: Listen to res.on("close"), NOT req.on("close") (which fires early in Node 18+ after POST body finishes)
-  const onResClose = () => {
-    if (!res.writableEnded) {
-      clientAborted = true;
-      requestAbortController.abort();
-    }
-  };
-  res.on("close", onResClose);
-
-  const sendEvent = (event: string, data: unknown) => {
-    if (clientAborted || res.writableEnded) return;
-    res.write(`event: ${event}\ndata: ${JSON.stringify(data)}\n\n`);
-  };
-
-  const heartbeatTimer = setInterval(() => {
-    if (clientAborted || res.writableEnded) return;
-    res.write(": ping\n\n");
-  }, SSE_HEARTBEAT_MS);
-
   try {
-    const needsRemoteFetch = isRemoteUrl(image) || (hasAudio && isRemoteUrl(audio));
-    if (needsRemoteFetch) {
-      sendEvent("stage", {
-        stage: "fetching",
-        message: hasAudio
-          ? "Loading sheet music & audio recording..."
-          : "Loading sheet music notation...",
-      });
+    const { 
+      image, 
+      mimeType, 
+      audio, 
+      audioMimeType, 
+      difficulty = "beginner", 
+      pieceTitle = "", 
+      composer = "", 
+      genre = "",
+      expectedKey = ""
+    } = req.body;
+    if (!image || !mimeType) {
+      return res.status(400).json({ error: "Missing image payload or mimeType." });
     }
 
-    const { base64: cleanImageBase64 } = await resolveBase64(
-      image,
-      "sheet music image",
-      requestAbortController.signal
-    );
+    // Helper to safely extract base64 data by removing any leading data URL headers or fetching remote URLs
+    const resolveBase64 = async (inputStr: string): Promise<string> => {
+      if (!inputStr) return "";
+      let targetUrl = inputStr;
+      if (targetUrl.includes("github.com") && targetUrl.includes("/blob/")) {
+        targetUrl = targetUrl.replace("https://github.com/", "https://raw.githubusercontent.com/").replace("/blob/", "/");
+      }
+      if (targetUrl.startsWith("http://") || targetUrl.startsWith("https://")) {
+        try {
+          const fetchRes = await fetch(targetUrl);
+          const arrayBuf = await fetchRes.arrayBuffer();
+          return Buffer.from(arrayBuf).toString("base64");
+        } catch (fetchErr) {
+          console.error("Failed to fetch remote asset for analysis:", fetchErr);
+        }
+      }
+      const base64Marker = ";base64,";
+      if (inputStr.includes(base64Marker)) {
+        return inputStr.split(base64Marker)[1];
+      }
+      const commaIndex = inputStr.indexOf(",");
+      if (commaIndex !== -1 && inputStr.startsWith("data:")) {
+        return inputStr.substring(commaIndex + 1);
+      }
+      return inputStr;
+    };
+
+    // Helper to safely sanitize MIME type (e.g. "audio/webm;codecs=opus" -> "audio/webm")
+    const sanitizeMimeType = (mimeStr: string): string => {
+      if (!mimeStr) return "";
+      let currentMime = mimeStr;
+      if (mimeStr.startsWith("data:")) {
+        const semiIndex = mimeStr.indexOf(";");
+        if (semiIndex !== -1) {
+          currentMime = mimeStr.substring(5, semiIndex);
+        } else {
+          const commaIndex = mimeStr.indexOf(",");
+          if (commaIndex !== -1) {
+            currentMime = mimeStr.substring(5, commaIndex);
+          }
+        }
+      }
+      return currentMime.split(";")[0].trim();
+    };
+
+    const cleanImageBase64 = await resolveBase64(image);
     const cleanImageMime = sanitizeMimeType(mimeType);
+    
+    const client = getGeminiClient();
+    const parts: any[] = [];
 
-    if (clientAborted) return;
-
-    const input: any[] = [
-      {
-        type: "image",
-        mime_type: cleanImageMime,
+    // Add sheet music image part
+    parts.push({
+      inlineData: {
+        mimeType: cleanImageMime,
         data: cleanImageBase64,
       },
-    ];
+    });
 
-    if (hasAudio) {
-      const { base64: cleanAudioBase64 } = await resolveBase64(
-        audio,
-        "audio",
-        requestAbortController.signal
-      );
+    // Add audio file part if uploaded
+    if (audio && audioMimeType) {
+      const cleanAudioBase64 = await resolveBase64(audio);
       const cleanAudioMime = sanitizeMimeType(audioMimeType);
-      if (cleanAudioBase64 && cleanAudioMime) {
-        input.push({
-          type: "audio",
-          mime_type: cleanAudioMime,
+      parts.push({
+        inlineData: {
+          mimeType: cleanAudioMime,
           data: cleanAudioBase64,
-        });
-      }
+        },
+      });
     }
 
-    if (clientAborted) return;
-
     // Compose prompt based on presence of audio recording
+    const hasAudio = !!(audio && audioMimeType);
     const userPrompt = hasAudio
       ? `Listen intently to the uploaded audio clip note-by-note and compare every pitch, note, and rhythm directly back to the provided sheet music score segment${pieceTitle ? ` for "${pieceTitle}"` : ""}${expectedKey ? ` (Score Key: ${expectedKey})` : ""}.
 CONDUCT AN ATTENTIVE NOTE-LEVEL PITCH AND ACCURACY AUDIT:
@@ -379,7 +131,7 @@ CONDUCT AN ATTENTIVE NOTE-LEVEL PITCH AND ACCURACY AUDIT:
 - Confirm key tonality adherence based on the visual score, but do NOT overlook individual note mistakes or wrong pitches.`
       : `Perform active sheet music diagnostics${pieceTitle ? ` for "${pieceTitle}"` : ""}${expectedKey ? ` (Score Key: ${expectedKey})` : ""} including key signature, main chord progressions with root chords and harmonic functions (e.g. I-IV-V, ii-V-I), technical trap doors, and practice instructions based strictly on the specified format guidelines for both classical and pop piano styles.`;
 
-    input.push({ type: "text", text: userPrompt });
+    parts.push({ text: userPrompt });
 
     const systemInstruction = `You are a precise, professional AI piano practice utility. The current user is performing at the **${difficulty.toUpperCase()}** difficulty level (Default is Beginner).
 You must adjust your feedback, critique rigidity, precision standards, and vocabulary matching to this selected difficulty. Beginners should receive encouraging, readable, instructive explanations focusing on fundamental note layouts and simple subdivisions; intermediate players should receive a balance of accuracy, flow, and phrasing; advanced players should receive professional-tier, uncompromisingly precise feedback on micro-timing, hand articulation, physical geography, and advanced dynamic expression.
@@ -462,210 +214,44 @@ ERROR HANDLING:
 If the uploaded image is unreadable, blurred, or unrelated to musical notation, output EXACTLY the following message containing no other text:
 Unable to analyze: The uploaded image is unreadable, blurred, or does not contain standard musical notation. Please upload a clear photo of piano sheet music.`;
 
-    const client = getGeminiClient();
-
-    sendEvent("stage", {
-      stage: "analyzing",
-      message: hasAudio
-        ? "Reading your score & listening to your performance..."
-        : "Reading your sheet music notation...",
-    });
-
-    const streamModelAnalysis = async (
-      model: string,
-      thinkingLevel: "low" | "minimal",
-      firstTokenTimeoutMs: number,
-      totalTimeoutMs: number,
-      onDelta: (text: string) => void,
-      onFirstToken: () => void
-    ): Promise<string> => {
-      let fullText = "";
-      let gotFirstToken = false;
-      let finished = false;
-
-      const attemptController = new AbortController();
-      const onParentAbort = () => attemptController.abort();
-      requestAbortController.signal.addEventListener("abort", onParentAbort, { once: true });
-
-      let firstTokenTimer: ReturnType<typeof setTimeout> | null = null;
-      let totalTimer: ReturnType<typeof setTimeout> | null = null;
-
-      const clearTimers = () => {
-        if (firstTokenTimer) {
-          clearTimeout(firstTokenTimer);
-          firstTokenTimer = null;
-        }
-        if (totalTimer) {
-          clearTimeout(totalTimer);
-          totalTimer = null;
-        }
-      };
-
-      const timeoutPromise = new Promise<never>((_, reject) => {
-        firstTokenTimer = setTimeout(() => {
-          if (!gotFirstToken && !finished && !clientAborted) {
-            attemptController.abort();
-            reject(new Error(`Model ${model} stalled waiting for first token (timeout after ${firstTokenTimeoutMs / 1000}s).`));
-          }
-        }, firstTokenTimeoutMs);
-
-        totalTimer = setTimeout(() => {
-          if (!finished && !clientAborted) {
-            attemptController.abort();
-            reject(new Error(`Model ${model} timed out after ${totalTimeoutMs / 1000}s.`));
-          }
-        }, totalTimeoutMs);
-      });
-
-      const runStream = async (): Promise<string> => {
-        const stream = await client.interactions.create({
-          model,
-          input,
-          system_instruction: systemInstruction,
-          generation_config: {
-            thinking_level: thinkingLevel,
-          },
-          stream: true,
-          store: false,
-        });
-
-        for await (const event of stream as AsyncIterable<any>) {
-          if (clientAborted || attemptController.signal.aborted) {
-            break;
-          }
-          if (
-            event?.event_type === "step.delta" &&
-            event?.delta?.type === "text" &&
-            typeof event.delta.text === "string" &&
-            event.delta.text.length > 0
-          ) {
-            if (!gotFirstToken) {
-              gotFirstToken = true;
-              if (firstTokenTimer) {
-                clearTimeout(firstTokenTimer);
-                firstTokenTimer = null;
-              }
-              onFirstToken();
-            }
-            fullText += event.delta.text;
-            onDelta(event.delta.text);
-          }
-        }
-
-        if (clientAborted || attemptController.signal.aborted) {
-          return "";
-        }
-        if (!fullText.trim()) {
-          throw new Error(`Model ${model} returned an empty response.`);
-        }
-        return fullText;
-      };
-
-      const streamPromise = runStream();
-      // Prevent unhandled rejection if timeoutPromise wins the race
-      streamPromise.catch(() => {});
-
-      try {
-        return await Promise.race([streamPromise, timeoutPromise]);
-      } finally {
-        finished = true;
-        clearTimers();
-        requestAbortController.signal.removeEventListener("abort", onParentAbort);
-      }
-    };
-
-    let modelUsed = PRIMARY_MODEL;
+    let analysis: string | undefined = "";
+    let modelUsed = "gemini-3.5-flash";
     let fallbackUsed = false;
-    let emittedAnyDelta = false;
-
-    const runPrimaryAttempt = () =>
-      streamModelAnalysis(
-        PRIMARY_MODEL,
-        "low",
-        PRIMARY_FIRST_TOKEN_TIMEOUT_MS,
-        PRIMARY_TOTAL_TIMEOUT_MS,
-        (delta) => {
-          emittedAnyDelta = true;
-          sendEvent("delta", { text: delta });
-        },
-        () => {
-          sendEvent("stage", {
-            stage: "generating",
-            message: "Drafting your diagnostic feedback...",
-          });
-        }
-      );
 
     try {
-      try {
-        await runPrimaryAttempt();
-      } catch (firstPrimaryErr: any) {
-        if (clientAborted) return;
-        const msg = String(firstPrimaryErr?.message || "").toLowerCase();
-        const isTimeout = msg.includes("timed out") || msg.includes("stalled");
-        const isNonRetryable = !classifyAnalysisError(firstPrimaryErr).retryable;
-
-        if (isNonRetryable || isTimeout || emittedAnyDelta) {
-          throw firstPrimaryErr;
-        }
-
-        // Retry the primary model once on quick transient errors before falling back
-        console.warn(`Primary model (${PRIMARY_MODEL}) hit a transient error. Retrying primary model before fallback...`, firstPrimaryErr);
-        sendEvent("stage", {
-          stage: "analyzing",
-          message: "Retrying detailed analysis for best accuracy...",
-        });
-        await new Promise((resolve) => setTimeout(resolve, 1200));
-        if (clientAborted) return;
-        await runPrimaryAttempt();
-      }
-    } catch (primaryErr: any) {
-      if (clientAborted) return;
-      if (!classifyAnalysisError(primaryErr).retryable) {
-        throw primaryErr;
-      }
-
-      console.warn(`Primary model (${PRIMARY_MODEL}) failed or timed out. Falling back to ${FALLBACK_MODEL} as last resort...`, primaryErr);
-
-      modelUsed = FALLBACK_MODEL;
-      fallbackUsed = true;
-      sendEvent("fallback", {
-        from: PRIMARY_MODEL,
-        to: FALLBACK_MODEL,
-        reason: primaryErr?.message || "High demand or timeout",
-        reset: emittedAnyDelta,
-      });
-
-      await streamModelAnalysis(
-        FALLBACK_MODEL,
-        "minimal",
-        FALLBACK_FIRST_TOKEN_TIMEOUT_MS,
-        FALLBACK_TOTAL_TIMEOUT_MS,
-        (delta) => {
-          sendEvent("delta", { text: delta });
+      const response = await client.models.generateContent({
+        model: "gemini-3.5-flash",
+        contents: { parts },
+        config: {
+          systemInstruction,
+          temperature: 0.15, // Low temperature for precise comparison
         },
-        () => {
-          sendEvent("stage", {
-            stage: "generating",
-            message: "Drafting your diagnostic feedback...",
-          });
-        }
-      );
+      });
+      analysis = response.text;
+    } catch (primaryErr: any) {
+      console.warn("Primary model (gemini-3.5-flash) failed or high demand. Trying fallback gemini-3.1-flash-lite...", primaryErr);
+      try {
+        modelUsed = "gemini-3.1-flash-lite";
+        fallbackUsed = true;
+        const response = await client.models.generateContent({
+          model: "gemini-3.1-flash-lite",
+          contents: { parts },
+          config: {
+            systemInstruction,
+            temperature: 0.15,
+          },
+        });
+        analysis = response.text;
+      } catch (fallbackErr: any) {
+        console.error("Fallback model (gemini-3.1-flash-lite) also failed:", fallbackErr);
+        throw new Error(`Evaluation engine failed. Primary model error: ${primaryErr.message || primaryErr}. Fallback model error: ${fallbackErr.message || fallbackErr}`);
+      }
     }
 
-    if (clientAborted) return;
-    sendEvent("done", { modelUsed, fallbackUsed });
+    res.json({ analysis, modelUsed, fallbackUsed });
   } catch (err: any) {
-    if (clientAborted) return;
     console.error("AI Analysis Error:", err);
-    const classified = classifyAnalysisError(err);
-    sendEvent("error", classified);
-  } finally {
-    clearInterval(heartbeatTimer);
-    res.off("close", onResClose);
-    if (!res.writableEnded) {
-      res.end();
-    }
+    res.status(500).json({ error: err.message || "An error occurred during score analysis." });
   }
 });
 

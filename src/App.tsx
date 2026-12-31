@@ -35,7 +35,6 @@ import { jsPDF } from "jspdf";
 import { PRESETS, ScorePreset } from "./presets";
 import { SAMPLE_PIECES, SamplePiece, preloadSampleAssets } from "./samples";
 import { audioSystem } from "./utils/audioSystem";
-import { compressAudioDataUrl, MAX_FILE_SIZE_BYTES, formatFileSize } from "./utils/audioCompressor";
 import { ConfettiCanvas } from "./components/Confetti";
 import { DotPatternBackground } from "./components/DotPatternBackground";
 import { SheetMusicZoomViewer } from "./components/SheetMusicZoomViewer";
@@ -67,65 +66,40 @@ export interface PracticeSession {
   fallbackUsed?: boolean;
 }
 
-type AnalysisStage = "compressing" | "fetching" | "analyzing" | "generating";
+const AnalyzingLoadingState: React.FC<{ hasAudio: boolean }> = ({ hasAudio }) => {
+  const [stepIndex, setStepIndex] = useState(0);
 
-const AnalyzingLoadingState: React.FC<{
-  hasAudio: boolean;
-  stage: AnalysisStage;
-  statusMessage: string;
-  streamedCharCount: number;
-  previewLine: string;
-  compressionNote: string | null;
-  elapsedSeconds: number;
-  onCancel: () => void;
-}> = ({
-  hasAudio,
-  stage,
-  statusMessage,
-  streamedCharCount,
-  previewLine,
-  compressionNote,
-  elapsedSeconds,
-  onCancel,
-}) => {
-  const stageSteps: { id: AnalysisStage; label: string }[] = [
-    { id: "compressing", label: "Optimize" },
-    { id: "fetching", label: "Prepare" },
-    { id: "analyzing", label: hasAudio ? "Listen" : "Read" },
-    { id: "generating", label: "Draft" },
-  ];
+  const steps = hasAudio
+    ? [
+        "Reading Your Music Sheet...",
+        "Listening To Your Performance...",
+        "Analyzing Your Tempo...",
+        "Checking Your Accuracy...",
+        "Almost There!"
+      ]
+    : [
+        "Reading Your Music Sheet...",
+        "Processing Sheet Notation...",
+        "Analyzing Your Tempo...",
+        "Checking Your Accuracy...",
+        "Almost There!"
+      ];
 
-  const activeIndex = stageSteps.findIndex((s) => s.id === stage);
-
-  // Smooth progress estimate combining stage baseline and real streamed characters
-  const progressPercent = (() => {
-    if (stage === "compressing") return 14;
-    if (stage === "fetching") return 28;
-    if (stage === "analyzing") return Math.min(58, 38 + elapsedSeconds * 1.5);
-    return Math.min(96, 60 + Math.sqrt(streamedCharCount) * 0.95);
-  })();
-
-  const defaultTitle =
-    stage === "compressing"
-      ? "Optimizing Audio Recording..."
-      : stage === "fetching"
-      ? "Loading Score Assets..."
-      : stage === "generating"
-      ? "Writing Diagnostic Feedback..."
-      : hasAudio
-      ? "Listening To Your Performance..."
-      : "Reading Your Music Sheet...";
-
-  const displayTitle = statusMessage || defaultTitle;
+  useEffect(() => {
+    const interval = setInterval(() => {
+      setStepIndex((prev) => (prev < steps.length - 1 ? prev + 1 : prev));
+    }, 5000);
+    return () => clearInterval(interval);
+  }, [steps.length]);
 
   return (
-    <div className="w-full liquid-glass-card p-8 sm:p-12 rounded-3xl shadow-xl flex flex-col items-center justify-center text-center space-y-6 relative overflow-hidden my-6 min-h-[360px]">
+    <div className="w-full liquid-glass-card p-8 sm:p-14 rounded-3xl shadow-xl flex flex-col items-center justify-center text-center space-y-8 relative overflow-hidden my-6 min-h-[360px]">
       {/* Ambient Google brand glow spots */}
       <div className="absolute -top-12 -left-12 w-48 h-48 bg-[#4285F4]/10 rounded-full blur-3xl pointer-events-none" />
       <div className="absolute -bottom-12 -right-12 w-48 h-48 bg-[#34A853]/10 rounded-full blur-3xl pointer-events-none" />
 
       {/* Centered Google Material Spinner */}
-      <div className="relative flex items-center justify-center">
+      <div className="relative flex items-center justify-center my-2">
         <svg
           className="w-16 h-16 sm:w-20 sm:h-20 animate-spin"
           viewBox="0 0 50 50"
@@ -143,73 +117,32 @@ const AnalyzingLoadingState: React.FC<{
         </svg>
       </div>
 
-      {/* Live Status & Progress */}
-      <div className="space-y-3 flex flex-col items-center justify-center max-w-lg w-full">
+      {/* Dynamic Progress Text below loading wheel */}
+      <div className="space-y-3 min-h-[70px] flex flex-col items-center justify-center max-w-lg w-full">
         <motion.div
-          key={displayTitle}
-          initial={{ opacity: 0, y: 6, scale: 0.98 }}
+          key={stepIndex}
+          initial={{ opacity: 0, y: 8, scale: 0.97 }}
           animate={{ opacity: 1, y: 0, scale: 1 }}
-          transition={{ duration: 0.3, ease: "easeOut" }}
-          className="font-serif text-xl sm:text-2xl font-bold text-[#141414] tracking-tight"
+          exit={{ opacity: 0, y: -8, scale: 0.97 }}
+          transition={{ duration: 0.35, ease: "easeOut" }}
+          className="font-serif text-2xl sm:text-3xl font-bold text-[#141414] tracking-tight"
         >
-          {displayTitle}
+          {steps[stepIndex]}
         </motion.div>
 
-        {/* Smooth Progress Bar */}
-        <div className="w-full max-w-sm h-2 bg-[#141414]/10 rounded-full overflow-hidden">
-          <div
-            className="h-full bg-[#141414] rounded-full transition-all duration-500 ease-out"
-            style={{ width: `${Math.max(8, Math.round(progressPercent))}%` }}
-          />
+        <div className="flex items-center space-x-2 pt-2">
+          {steps.map((_, idx) => (
+            <div
+              key={idx}
+              className={`h-1.5 rounded-full transition-all duration-500 ${
+                idx === stepIndex
+                  ? "w-7 bg-[#141414]"
+                  : "w-1.5 bg-[#141414]/20"
+              }`}
+            />
+          ))}
         </div>
-
-        {/* Stage Step Indicators + Elapsed Timer */}
-        <div className="flex items-center justify-between w-full max-w-sm pt-1 text-[10px] font-mono uppercase tracking-wider text-[#141414]/60">
-          <div className="flex items-center space-x-2">
-            {stageSteps.map((s, idx) => (
-              <span
-                key={s.id}
-                className={
-                  idx === activeIndex
-                    ? "text-[#141414] font-bold"
-                    : idx < activeIndex
-                    ? "text-[#141414]/70"
-                    : "text-[#141414]/35"
-                }
-              >
-                {s.label}
-              </span>
-            ))}
-          </div>
-          <span className="tabular-nums font-bold text-[#141414]/70">{elapsedSeconds}s</span>
-        </div>
-
-        {/* Audio Compression Chip */}
-        {compressionNote && (
-          <div className="liquid-glass-panel px-3 py-1 rounded-full text-[11px] font-mono text-emerald-900">
-            {compressionNote}
-          </div>
-        )}
-
-        {/* Live Streaming Preview */}
-        {stage === "generating" && previewLine && (
-          <div className="w-full max-w-md liquid-glass-panel px-4 py-2.5 rounded-2xl text-left">
-            <p className="text-[11px] font-mono text-[#141414]/70 line-clamp-2 leading-relaxed">
-              {previewLine}
-            </p>
-          </div>
-        )}
       </div>
-
-      {/* Cancel Button */}
-      <button
-        type="button"
-        onClick={onCancel}
-        className="liquid-glass-pill px-5 py-2 rounded-full text-xs font-mono font-bold uppercase tracking-wider text-[#141414] hover:bg-white/85 transition-all flex items-center space-x-1.5 cursor-pointer active:scale-[0.98]"
-      >
-        <X className="w-3.5 h-3.5" />
-        <span>Cancel</span>
-      </button>
     </div>
   );
 };
@@ -258,21 +191,13 @@ export default function App() {
   const [isPlayingAudio, setIsPlayingAudio] = useState<boolean>(false);
 
   const [isAnalyzing, setIsAnalyzing] = useState<boolean>(false);
-  const [analysisStage, setAnalysisStage] = useState<AnalysisStage>("analyzing");
-  const [analysisStatusMessage, setAnalysisStatusMessage] = useState<string>("");
-  const [streamedCharCount, setStreamedCharCount] = useState<number>(0);
-  const [streamPreviewLine, setStreamPreviewLine] = useState<string>("");
-  const [compressionNote, setCompressionNote] = useState<string | null>(null);
-  const [analysisElapsed, setAnalysisElapsed] = useState<number>(0);
   const [analysisResult, setAnalysisResult] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
-  const [errorRetryable, setErrorRetryable] = useState<boolean>(false);
   const [copied, setCopied] = useState<boolean>(false);
   const [currentModel, setCurrentModel] = useState<string | null>(null);
   const [fallbackUsed, setFallbackUsed] = useState<boolean>(false);
   const [difficulty, setDifficulty] = useState<"beginner" | "intermediate" | "advanced">("beginner");
   const [mobileStageTab, setMobileStageTab] = useState<"notation" | "audio">("notation");
-  const analysisAbortRef = useRef<AbortController | null>(null);
 
   const fileInputRef = useRef<HTMLInputElement>(null);
   const audioInputRef = useRef<HTMLInputElement>(null);
@@ -1112,15 +1037,6 @@ export default function App() {
   const processUploadedFile = (file: File) => {
     if (!file.type.startsWith("image/")) {
       setError("Please upload an image file (PNG, JPG, or SVG).");
-      setErrorRetryable(false);
-      return;
-    }
-
-    if (file.size > MAX_FILE_SIZE_BYTES) {
-      setError(
-        `This image is ${formatFileSize(file.size)}, which exceeds the 10 MB maximum file size limit. Please choose a smaller image.`
-      );
-      setErrorRetryable(false);
       return;
     }
 
@@ -1201,15 +1117,6 @@ export default function App() {
   const processUploadedAudioFile = (file: File) => {
     if (!file.type.startsWith("audio/")) {
       setError("Please upload an audio file (MP3, WAV, or M4A).");
-      setErrorRetryable(false);
-      return;
-    }
-
-    if (file.size > MAX_FILE_SIZE_BYTES) {
-      setError(
-        `This audio file is ${formatFileSize(file.size)}, which exceeds the 10 MB maximum file size limit. Please trim or compress it before uploading.`
-      );
-      setErrorRetryable(false);
       return;
     }
 
@@ -1220,12 +1127,10 @@ export default function App() {
         setAudioMime(file.type);
         setAudioFileName(file.name);
         setError(null);
-        setErrorRetryable(false);
       }
     };
     reader.onerror = () => {
       setError("Failed to read audio file.");
-      setErrorRetryable(false);
     };
     reader.readAsDataURL(file);
   };
@@ -1254,7 +1159,6 @@ export default function App() {
     if (files && files.length > 0) {
       processUploadedFile(files[0]);
     }
-    e.target.value = "";
   };
 
   // File drag & drop handlers for Audio Practice
@@ -1281,7 +1185,6 @@ export default function App() {
     if (files && files.length > 0) {
       processUploadedAudioFile(files[0]);
     }
-    e.target.value = "";
   };
 
   // Recording timer effect
@@ -1303,23 +1206,6 @@ export default function App() {
       }
     };
   }, [isRecording]);
-
-  // Elapsed timer while analysis is running
-  useEffect(() => {
-    if (!isAnalyzing) return;
-    setAnalysisElapsed(0);
-    const id = setInterval(() => {
-      setAnalysisElapsed((prev) => prev + 1);
-    }, 1000);
-    return () => clearInterval(id);
-  }, [isAnalyzing]);
-
-  // Abort any in-flight analysis stream if component unmounts
-  useEffect(() => {
-    return () => {
-      analysisAbortRef.current?.abort();
-    };
-  }, []);
 
   // Scroll to top when changing pages
   useEffect(() => {
@@ -1360,30 +1246,19 @@ export default function App() {
 
       recorder.onstop = () => {
         const audioBlob = new Blob(audioChunksRef.current, { type: recorder.mimeType || "audio/webm" });
-
-        // Stop audio streams tracks cleanly
-        stream.getTracks().forEach((track) => track.stop());
-        setRecordingStream(null);
-
-        if (audioBlob.size > MAX_FILE_SIZE_BYTES) {
-          setError(
-            `Your recording is ${formatFileSize(audioBlob.size)}, which exceeds the 10 MB maximum file size limit. Please record a shorter take.`
-          );
-          setErrorRetryable(false);
-          return;
-        }
-
         const reader = new FileReader();
         reader.onloadend = () => {
           if (typeof reader.result === "string") {
             setAudioUri(reader.result);
             setAudioMime(recorder.mimeType || "audio/webm");
             setAudioFileName(`live_practice_${Date.now().toString().slice(-6)}.wav`);
-            setError(null);
-            setErrorRetryable(false);
           }
         };
         reader.readAsDataURL(audioBlob);
+        
+        // Stop audio streams tracks cleanly
+        stream.getTracks().forEach((track) => track.stop());
+        setRecordingStream(null);
       };
 
       mediaRecorderRef.current = recorder;
@@ -1452,48 +1327,17 @@ export default function App() {
     setShowConfetti(false);
   }, []);
 
-  // Cancel an active streaming analysis and return cleanly to setup preserving staged assets
-  const handleCancelAnalysis = () => {
-    audioSystem.playClick();
-    if (analysisAbortRef.current) {
-      analysisAbortRef.current.abort();
-      analysisAbortRef.current = null;
-    }
-    setIsAnalyzing(false);
-    setAnalysisStatusMessage("");
-    setStreamedCharCount(0);
-    setStreamPreviewLine("");
-    setCompressionNote(null);
-    setError(null);
-    setErrorRetryable(false);
-    setPage("setup");
-  };
-
-  // Trigger professional SSE streaming analysis via Server API
+  // Trigger professional analysis via Server API
   const handleAnalyzeScore = async () => {
-    if (analysisAbortRef.current) {
-      analysisAbortRef.current.abort();
-    }
-    const controller = new AbortController();
-    analysisAbortRef.current = controller;
-
     const hadAudio = Boolean(audioUri);
     setLastAnalyzedWithAudio(hadAudio);
     setIsAnalyzing(true);
-    setAnalysisStage(hadAudio ? "compressing" : "analyzing");
-    setAnalysisStatusMessage(
-      hadAudio ? "Preparing audio recording..." : "Reading your sheet music notation..."
-    );
-    setStreamedCharCount(0);
-    setStreamPreviewLine("");
-    setCompressionNote(null);
     setShowConfetti(false);
     setShowAnalyseFirstCallout(false);
     setShowReportSavedCallout(false);
     setShowStuckCallout(false);
     setHasShownStuckCallout(false);
     setError(null);
-    setErrorRetryable(false);
     setAnalysisResult(null);
     setCurrentModel(null);
     setFallbackUsed(false);
@@ -1511,51 +1355,24 @@ export default function App() {
         payloadImage = svgUri.base64;
         payloadMime = svgUri.mimeType;
       } else {
-        setErrorRetryable(false);
         throw new Error("Please upload a sheet music image before proceeding with the evaluation.");
       }
-
-      // Compress large local audio clips (> 1 MB) to mono 16 kHz WAV before uploading
-      let payloadAudio = audioUri;
-      let payloadAudioMime = audioMime;
-      if (audioUri && audioMime) {
-        setAnalysisStage("compressing");
-        setAnalysisStatusMessage("Optimizing audio for faster analysis...");
-        const compressed = await compressAudioDataUrl(audioUri, audioMime, controller.signal);
-        payloadAudio = compressed.dataUrl;
-        payloadAudioMime = compressed.mimeType;
-        if (compressed.wasCompressed) {
-          setCompressionNote(
-            `Compressed audio: ${formatFileSize(compressed.originalBytes)} → ${formatFileSize(compressed.compressedBytes)}`
-          );
-        }
-      }
-
-      if (controller.signal.aborted) return;
-
-      setAnalysisStage("analyzing");
-      setAnalysisStatusMessage(
-        hadAudio
-          ? "Reading your score & listening to your performance..."
-          : "Reading your sheet music notation..."
-      );
 
       const response = await fetch("/api/analyze", {
         method: "POST",
         headers: {
           "Content-Type": "application/json",
         },
-        signal: controller.signal,
         body: JSON.stringify({
           image: payloadImage,
           mimeType: payloadMime,
-          audio: payloadAudio,
-          audioMimeType: payloadAudioMime,
+          audio: audioUri,
+          audioMimeType: audioMime,
           difficulty: difficulty,
           pieceTitle: selectedSample ? selectedSample.title : (selectedPreset ? selectedPreset.title : (customFileName || "")),
           composer: selectedSample ? selectedSample.composer : (selectedPreset ? selectedPreset.composer : ""),
-          genre: selectedSample?.id === "until_i_found_you"
-            ? "Pop / Doo-Wop Ballad"
+          genre: selectedSample?.id === "until_i_found_you" 
+            ? "Pop / Doo-Wop Ballad" 
             : (selectedSample ? "Classical" : undefined),
           expectedKey: selectedSample?.key || (selectedPreset ? selectedPreset.key : undefined),
         }),
@@ -1563,108 +1380,14 @@ export default function App() {
 
       if (!response.ok) {
         const errData = await response.json().catch(() => ({}));
-        const status = response.status;
-        setErrorRetryable(status >= 500 || status === 429 || status === 408);
-        throw new Error(errData.error || `Server returned error status: ${status}`);
+        throw new Error(errData.error || `Server returned error status: ${response.status}`);
       }
 
-      if (!response.body) {
-        setErrorRetryable(true);
-        throw new Error("Streaming response was unavailable. Please try again.");
-      }
+      const data = await response.json();
+      const analysisText = data.analysis || "";
+      const modelUsedVal = data.modelUsed || "gemini-3.5-flash";
+      const fallbackUsedVal = !!data.fallbackUsed;
 
-      const reader = response.body.getReader();
-      const decoder = new TextDecoder();
-      let buffer = "";
-      let fullText = "";
-      let modelUsedVal = "gemini-helium";
-      let fallbackUsedVal = false;
-      let streamCompleted = false;
-
-      const handleSseEvent = (eventName: string, rawData: string) => {
-        if (!rawData) return;
-        let payload: any = {};
-        try {
-          payload = JSON.parse(rawData);
-        } catch {
-          return;
-        }
-
-        if (eventName === "stage") {
-          const nextStage = payload.stage as AnalysisStage;
-          if (nextStage === "fetching" || nextStage === "analyzing" || nextStage === "generating") {
-            setAnalysisStage(nextStage);
-          }
-          if (typeof payload.message === "string" && payload.message) {
-            setAnalysisStatusMessage(payload.message);
-          }
-        } else if (eventName === "fallback") {
-          fallbackUsedVal = true;
-          if (payload.to) modelUsedVal = payload.to;
-          if (payload.reset) {
-            fullText = "";
-            setStreamedCharCount(0);
-            setStreamPreviewLine("");
-          }
-          setAnalysisStage("analyzing");
-          setAnalysisStatusMessage("Switching to faster backup model...");
-        } else if (eventName === "delta") {
-          if (typeof payload.text === "string" && payload.text) {
-            fullText += payload.text;
-            setStreamedCharCount(fullText.length);
-            const lines = fullText
-              .split("\n")
-              .map((l) => l.replace(/^[#*\-\s]+/, "").replace(/\*\*/g, "").trim())
-              .filter((l) => l.length > 8);
-            if (lines.length > 0) {
-              setStreamPreviewLine(lines[lines.length - 1]);
-            }
-          }
-        } else if (eventName === "done") {
-          if (payload.modelUsed) modelUsedVal = payload.modelUsed;
-          if (typeof payload.fallbackUsed === "boolean") fallbackUsedVal = payload.fallbackUsed;
-          streamCompleted = true;
-        } else if (eventName === "error") {
-          setErrorRetryable(payload.retryable !== false);
-          throw new Error(payload.message || "An error occurred during score analysis.");
-        }
-      };
-
-      while (true) {
-        const { value, done } = await reader.read();
-        if (done) break;
-        buffer += decoder.decode(value, { stream: true });
-
-        let boundaryIndex = buffer.indexOf("\n\n");
-        while (boundaryIndex !== -1) {
-          const rawBlock = buffer.slice(0, boundaryIndex);
-          buffer = buffer.slice(boundaryIndex + 2);
-
-          let eventName = "message";
-          const dataLines: string[] = [];
-          for (const line of rawBlock.split("\n")) {
-            if (line.startsWith(":") || !line.trim()) continue;
-            if (line.startsWith("event:")) {
-              eventName = line.slice(6).trim();
-            } else if (line.startsWith("data:")) {
-              dataLines.push(line.slice(5).trim());
-            }
-          }
-          if (dataLines.length > 0) {
-            handleSseEvent(eventName, dataLines.join("\n"));
-          }
-          boundaryIndex = buffer.indexOf("\n\n");
-        }
-      }
-
-      if (controller.signal.aborted) return;
-
-      if (!streamCompleted && !fullText.trim()) {
-        setErrorRetryable(true);
-        throw new Error("The connection closed before analysis finished. Please try again.");
-      }
-
-      const analysisText = fullText;
       setAnalysisResult(analysisText);
       setCurrentModel(modelUsedVal);
       setFallbackUsed(fallbackUsedVal);
@@ -1674,8 +1397,8 @@ export default function App() {
         let isGood = false;
         let scoreVal = 0;
         const parsed = parseAnalysisResult(analysisText);
-        const ratingBullet = parsed.performance.find((bullet) =>
-          bullet.toLowerCase().startsWith("expert rating:") ||
+        const ratingBullet = parsed.performance.find(bullet => 
+          bullet.toLowerCase().startsWith("expert rating:") || 
           bullet.toLowerCase().startsWith("**expert rating**:") ||
           bullet.toLowerCase().includes("expert rating")
         );
@@ -1705,7 +1428,7 @@ export default function App() {
           fallbackUsed: fallbackUsedVal,
         };
 
-        setHistory((prev) => {
+        setHistory(prev => {
           const updated = [newSession, ...prev];
           try {
             localStorage.setItem("temposight_practice_history", JSON.stringify(updated));
@@ -1719,15 +1442,9 @@ export default function App() {
         setShowReportSavedCallout(true);
       }
     } catch (err: any) {
-      if (err?.name === "AbortError" || controller.signal.aborted) {
-        return;
-      }
       setError(err.message || "Connection failure with the sheet music engine.");
     } finally {
-      if (analysisAbortRef.current === controller) {
-        analysisAbortRef.current = null;
-        setIsAnalyzing(false);
-      }
+      setIsAnalyzing(false);
     }
   };
 
@@ -2496,7 +2213,7 @@ export default function App() {
                     ) : (
                       <div className="space-y-1">
                         <p className="text-[17px] font-bold text-[#141414]">Drag &amp; drop notation screenshot</p>
-                        <p className="text-[12px] font-mono opacity-60 uppercase">PNG, JPG, or SVG snippet • Max 10 MB</p>
+                        <p className="text-[12px] font-mono opacity-60 uppercase">PNG, JPG, or SVG snippet</p>
                       </div>
                     )}
                   </div>
@@ -2690,7 +2407,7 @@ export default function App() {
                       <div className="flex flex-col items-center justify-center space-y-1 opacity-75 py-2">
                         <UploadCloud className="w-5 h-5 shrink-0 font-bold" />
                         <span className="text-[16px] font-serif font-bold text-[#141414]">Upload audio file</span>
-                        <span className="text-[10px] font-mono uppercase tracking-wider block">MP3, WAV, or M4A file • Max 10 MB</span>
+                        <span className="text-[10px] font-mono uppercase tracking-wider block">MP3, WAV, or M4A file</span>
                       </div>
                     </div>
                   )}
@@ -2801,41 +2518,20 @@ export default function App() {
 
             {/* Error panel in report page */}
             {error && (
-              <div className="p-5 liquid-glass-card border-rose-500/40 rounded-2xl flex flex-col sm:flex-row sm:items-center justify-between gap-4 mb-8">
-                <div className="flex items-start space-x-3">
-                  <AlertTriangle className="w-5 h-5 text-red-700 mt-0.5 shrink-0" />
-                  <div className="space-y-1">
-                    <span className="text-sm font-serif font-bold uppercase tracking-wide text-red-800 block">
-                      Diagnostic Interrupted
-                    </span>
-                    <p className="text-xs font-mono text-[#141414]/90 leading-relaxed">{error}</p>
-                  </div>
+              <div className="p-5 liquid-glass-card border-rose-500/40 rounded-2xl flex items-start space-x-3 mb-8">
+                <AlertTriangle className="w-5 h-5 text-red-700 mt-0.5 shrink-0" />
+                <div className="space-y-1">
+                  <span className="text-sm font-serif font-bold uppercase tracking-wide text-red-800 block">
+                    Diagnostic Interrupted
+                  </span>
+                  <p className="text-xs font-mono text-[#141414]/90 leading-relaxed">{error}</p>
                 </div>
-                {errorRetryable && (
-                  <button
-                    type="button"
-                    onClick={handleAnalyzeScore}
-                    className="liquid-glass-pill px-4 py-2 rounded-full text-xs font-mono font-bold uppercase tracking-wider text-[#141414] hover:bg-white/85 transition-all flex items-center space-x-1.5 cursor-pointer shrink-0 self-start sm:self-center active:scale-[0.98]"
-                  >
-                    <RefreshCw className="w-3.5 h-3.5" />
-                    <span>Try Again</span>
-                  </button>
-                )}
               </div>
             )}
 
             {/* Real-time Optical Active Loading Viewport */}
             {isAnalyzing && (
-              <AnalyzingLoadingState
-                hasAudio={Boolean(audioUri)}
-                stage={analysisStage}
-                statusMessage={analysisStatusMessage}
-                streamedCharCount={streamedCharCount}
-                previewLine={streamPreviewLine}
-                compressionNote={compressionNote}
-                elapsedSeconds={analysisElapsed}
-                onCancel={handleCancelAnalysis}
-              />
+              <AnalyzingLoadingState hasAudio={Boolean(audioUri)} />
             )}
 
             {/* Empty report state fallback */}
@@ -2879,7 +2575,7 @@ export default function App() {
                   <div className="space-y-10">
 
                     {/* AI Model Status & Processor Info Card (Shown only if fallback or non-default model is used) */}
-                    {(fallbackUsed || (currentModel && currentModel !== "gemini-helium")) && (
+                    {(fallbackUsed || (currentModel && currentModel !== "gemini-3.5-flash")) && (
                       <div className="liquid-glass-card p-5 flex flex-col sm:flex-row sm:items-center justify-between gap-4 rounded-3xl">
                         <div className="space-y-1">
                           <div className="flex items-center space-x-2 text-[#141414]">
@@ -2890,7 +2586,7 @@ export default function App() {
                           <p className="text-xs text-[#141414]/70 leading-relaxed font-sans max-w-lg">
                             {fallbackUsed ? (
                               <span>
-                                Our primary model <code className="font-mono bg-white/60 border border-white/80 px-1.5 py-0.5 rounded text-[11px]">gemini-helium</code> is currently experiencing high demand. To ensure fast results, your request was automatically routed to <code className="font-mono bg-white/60 border border-white/80 px-1.5 py-0.5 rounded text-[11px]">{currentModel || "gemini-3.5-flash-lite"}</code>.
+                                Our advanced model <code className="font-mono bg-white/60 border border-white/80 px-1.5 py-0.5 rounded text-[11px]">gemini-3.5-flash</code> is currently experiencing high demand. To ensure instant results, your request was automatically routed to another model <code className="font-mono bg-white/60 border border-white/80 px-1.5 py-0.5 rounded text-[11px]">{currentModel || "gemini-3.1-flash-lite"}</code>.
                               </span>
                             ) : (
                               <span>
@@ -3139,7 +2835,7 @@ export default function App() {
                                   <div className="flex flex-col items-center justify-center space-y-1 opacity-75 py-2">
                                     <UploadCloud className="w-5 h-5 shrink-0 font-bold" />
                                     <span className="text-[16px] font-serif font-bold text-[#141414]">Upload audio file</span>
-                                    <span className="text-[10px] font-mono uppercase tracking-wider block">MP3, WAV, or M4A file • Max 10 MB</span>
+                                    <span className="text-[10px] font-mono uppercase tracking-wider block">MP3, WAV, or M4A file</span>
                                   </div>
                                 </div>
                               )}
