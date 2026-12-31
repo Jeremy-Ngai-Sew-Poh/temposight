@@ -1565,7 +1565,12 @@ export default function App() {
         const errData = await response.json().catch(() => ({}));
         const status = response.status;
         setErrorRetryable(status >= 500 || status === 429 || status === 408);
-        throw new Error(errData.error || `Server returned error status: ${status}`);
+        throw new Error(
+          errData.error ||
+            (status === 413
+              ? "Uploaded files are too large. Maximum allowed size is 10 MB per file."
+              : `Server returned error status: ${status}`)
+        );
       }
 
       if (!response.body) {
