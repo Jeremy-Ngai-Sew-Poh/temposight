@@ -52,6 +52,14 @@ import { PracticeStrategyLayered } from "./components/PracticeStrategyLayered";
 import { PerformanceAuditSection } from "./components/PerformanceAuditSection";
 import { LiveWaveformVisualizer } from "./components/LiveWaveformVisualizer";
 
+const MAX_FILE_SIZE_BYTES = 10 * 1024 * 1024; // 10 MB max per image or audio file
+
+function formatFileSize(bytes: number): string {
+  if (bytes < 1024) return `${bytes} B`;
+  if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(0)} KB`;
+  return `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
+}
+
 export interface PracticeSession {
   id: string;
   timestamp: string;
@@ -1040,6 +1048,13 @@ export default function App() {
       return;
     }
 
+    if (file.size > MAX_FILE_SIZE_BYTES) {
+      setError(
+        `This image is ${formatFileSize(file.size)}, which exceeds the 10 MB maximum file size limit. Please choose a smaller image.`
+      );
+      return;
+    }
+
     const reader = new FileReader();
     reader.onload = () => {
       if (typeof reader.result === "string") {
@@ -1120,6 +1135,13 @@ export default function App() {
       return;
     }
 
+    if (file.size > MAX_FILE_SIZE_BYTES) {
+      setError(
+        `This audio file is ${formatFileSize(file.size)}, which exceeds the 10 MB maximum file size limit. Please trim or compress it before uploading.`
+      );
+      return;
+    }
+
     const reader = new FileReader();
     reader.onload = () => {
       if (typeof reader.result === "string") {
@@ -1159,6 +1181,7 @@ export default function App() {
     if (files && files.length > 0) {
       processUploadedFile(files[0]);
     }
+    e.target.value = "";
   };
 
   // File drag & drop handlers for Audio Practice
@@ -1185,6 +1208,7 @@ export default function App() {
     if (files && files.length > 0) {
       processUploadedAudioFile(files[0]);
     }
+    e.target.value = "";
   };
 
   // Recording timer effect
@@ -1246,19 +1270,28 @@ export default function App() {
 
       recorder.onstop = () => {
         const audioBlob = new Blob(audioChunksRef.current, { type: recorder.mimeType || "audio/webm" });
+
+        // Stop audio streams tracks cleanly
+        stream.getTracks().forEach((track) => track.stop());
+        setRecordingStream(null);
+
+        if (audioBlob.size > MAX_FILE_SIZE_BYTES) {
+          setError(
+            `Your recording is ${formatFileSize(audioBlob.size)}, which exceeds the 10 MB maximum file size limit. Please record a shorter take.`
+          );
+          return;
+        }
+
         const reader = new FileReader();
         reader.onloadend = () => {
           if (typeof reader.result === "string") {
             setAudioUri(reader.result);
             setAudioMime(recorder.mimeType || "audio/webm");
             setAudioFileName(`live_practice_${Date.now().toString().slice(-6)}.wav`);
+            setError(null);
           }
         };
         reader.readAsDataURL(audioBlob);
-        
-        // Stop audio streams tracks cleanly
-        stream.getTracks().forEach((track) => track.stop());
-        setRecordingStream(null);
       };
 
       mediaRecorderRef.current = recorder;
@@ -2213,7 +2246,7 @@ export default function App() {
                     ) : (
                       <div className="space-y-1">
                         <p className="text-[17px] font-bold text-[#141414]">Drag &amp; drop notation screenshot</p>
-                        <p className="text-[12px] font-mono opacity-60 uppercase">PNG, JPG, or SVG snippet</p>
+                        <p className="text-[12px] font-mono opacity-60 uppercase">PNG, JPG, or SVG snippet • Max 10 MB</p>
                       </div>
                     )}
                   </div>
@@ -2407,7 +2440,7 @@ export default function App() {
                       <div className="flex flex-col items-center justify-center space-y-1 opacity-75 py-2">
                         <UploadCloud className="w-5 h-5 shrink-0 font-bold" />
                         <span className="text-[16px] font-serif font-bold text-[#141414]">Upload audio file</span>
-                        <span className="text-[10px] font-mono uppercase tracking-wider block">MP3, WAV, or M4A file</span>
+                        <span className="text-[10px] font-mono uppercase tracking-wider block">MP3, WAV, or M4A file • Max 10 MB</span>
                       </div>
                     </div>
                   )}
@@ -2835,7 +2868,7 @@ export default function App() {
                                   <div className="flex flex-col items-center justify-center space-y-1 opacity-75 py-2">
                                     <UploadCloud className="w-5 h-5 shrink-0 font-bold" />
                                     <span className="text-[16px] font-serif font-bold text-[#141414]">Upload audio file</span>
-                                    <span className="text-[10px] font-mono uppercase tracking-wider block">MP3, WAV, or M4A file</span>
+                                    <span className="text-[10px] font-mono uppercase tracking-wider block">MP3, WAV, or M4A file • Max 10 MB</span>
                                   </div>
                                 </div>
                               )}

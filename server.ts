@@ -9,8 +9,35 @@ dotenv.config();
 const app = express();
 const PORT = 3000;
 
-// Increase request limit for base64 image uploads
-app.use(express.json({ limit: "50mb" }));
+// Cap JSON envelope at 30mb (accommodates two base64-encoded 10 MB files + metadata)
+app.use(express.json({ limit: "30mb" }));
+
+// Return clean JSON on HTTP 413 instead of Express's default HTML error page
+app.use((err: any, _req: express.Request, res: express.Response, next: express.NextFunction) => {
+  if (err?.type === "entity.too.large" || err?.status === 413 || err?.statusCode === 413) {
+    return res.status(413).json({
+      error: "Uploaded files are too large. Maximum allowed size is 10 MB per file.",
+    });
+  }
+  next(err);
+});
+
+const MAX_FILE_BYTES = 10 * 1024 * 1024; // 10 MB max per image or audio file
+
+class PayloadTooLargeError extends Error {
+  status = 413;
+  constructor(message: string) {
+    super(message);
+    this.name = "PayloadTooLargeError";
+  }
+}
+
+function estimateBase64Bytes(base64Str: string): number {
+  const cleaned = base64Str.trim();
+  if (!cleaned) return 0;
+  const padding = cleaned.endsWith("==") ? 2 : cleaned.endsWith("=") ? 1 : 0;
+  return Math.max(0, Math.floor((cleaned.length * 3) / 4) - padding);
+}
 
 // Initialize GoogleGenAI SDK safely
 let ai: GoogleGenAI | null = null;
@@ -51,7 +78,7 @@ app.post("/api/analyze", async (req, res) => {
     }
 
     // Helper to safely extract base64 data by removing any leading data URL headers or fetching remote URLs
-    const resolveBase64 = async (inputStr: string): Promise<string> => {
+    const resolveBase64 = async (inputStr: string, label: string): Promise<string> => {
       if (!inputStr) return "";
       let targetUrl = inputStr;
       if (targetUrl.includes("github.com") && targetUrl.includes("/blob/")) {
@@ -60,21 +87,46 @@ app.post("/api/analyze", async (req, res) => {
       if (targetUrl.startsWith("http://") || targetUrl.startsWith("https://")) {
         try {
           const fetchRes = await fetch(targetUrl);
+          const contentLengthHeader = fetchRes.headers.get("content-length");
+          if (contentLengthHeader) {
+            const declaredSize = parseInt(contentLengthHeader, 10);
+            if (!Number.isNaN(declaredSize) && declaredSize > MAX_FILE_BYTES) {
+              throw new PayloadTooLargeError(
+                `The ${label} file is ${(declaredSize / (1024 * 1024)).toFixed(1)} MB, which exceeds the 10 MB maximum file size limit.`
+              );
+            }
+          }
           const arrayBuf = await fetchRes.arrayBuffer();
+          if (arrayBuf.byteLength > MAX_FILE_BYTES) {
+            throw new PayloadTooLargeError(
+              `The ${label} file is ${(arrayBuf.byteLength / (1024 * 1024)).toFixed(1)} MB, which exceeds the 10 MB maximum file size limit.`
+            );
+          }
           return Buffer.from(arrayBuf).toString("base64");
         } catch (fetchErr) {
+          if (fetchErr instanceof PayloadTooLargeError) {
+            throw fetchErr;
+          }
           console.error("Failed to fetch remote asset for analysis:", fetchErr);
         }
       }
+      let rawBase64 = inputStr;
       const base64Marker = ";base64,";
       if (inputStr.includes(base64Marker)) {
-        return inputStr.split(base64Marker)[1];
+        rawBase64 = inputStr.split(base64Marker)[1];
+      } else {
+        const commaIndex = inputStr.indexOf(",");
+        if (commaIndex !== -1 && inputStr.startsWith("data:")) {
+          rawBase64 = inputStr.substring(commaIndex + 1);
+        }
       }
-      const commaIndex = inputStr.indexOf(",");
-      if (commaIndex !== -1 && inputStr.startsWith("data:")) {
-        return inputStr.substring(commaIndex + 1);
+      const decodedBytes = estimateBase64Bytes(rawBase64);
+      if (decodedBytes > MAX_FILE_BYTES) {
+        throw new PayloadTooLargeError(
+          `The ${label} file is ${(decodedBytes / (1024 * 1024)).toFixed(1)} MB, which exceeds the 10 MB maximum file size limit.`
+        );
       }
-      return inputStr;
+      return rawBase64;
     };
 
     // Helper to safely sanitize MIME type (e.g. "audio/webm;codecs=opus" -> "audio/webm")
@@ -95,7 +147,7 @@ app.post("/api/analyze", async (req, res) => {
       return currentMime.split(";")[0].trim();
     };
 
-    const cleanImageBase64 = await resolveBase64(image);
+    const cleanImageBase64 = await resolveBase64(image, "sheet music image");
     const cleanImageMime = sanitizeMimeType(mimeType);
     
     const client = getGeminiClient();
@@ -111,7 +163,7 @@ app.post("/api/analyze", async (req, res) => {
 
     // Add audio file part if uploaded
     if (audio && audioMimeType) {
-      const cleanAudioBase64 = await resolveBase64(audio);
+      const cleanAudioBase64 = await resolveBase64(audio, "audio");
       const cleanAudioMime = sanitizeMimeType(audioMimeType);
       parts.push({
         inlineData: {
@@ -250,6 +302,9 @@ Unable to analyze: The uploaded image is unreadable, blurred, or does not contai
 
     res.json({ analysis, modelUsed, fallbackUsed });
   } catch (err: any) {
+    if (err instanceof PayloadTooLargeError || err?.status === 413) {
+      return res.status(413).json({ error: err.message });
+    }
     console.error("AI Analysis Error:", err);
     res.status(500).json({ error: err.message || "An error occurred during score analysis." });
   }
