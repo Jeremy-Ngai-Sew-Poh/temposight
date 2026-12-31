@@ -14,7 +14,7 @@ app.use(express.json({ limit: "30mb" }));
 
 // Clean HTTP 413 JSON response when Express rejects an oversized request body
 app.use((err: any, _req: express.Request, res: express.Response, next: express.NextFunction) => {
-  if (err?.type === "entity.too.large" || err?.status === 413 || err?.statusCode === 413) {
+  if (err?.type === "entity.too.large" || err?.status === 413) {
     return res.status(413).json({
       error: "Uploaded files are too large. Maximum allowed size is 10 MB per file.",
     });
@@ -23,16 +23,9 @@ app.use((err: any, _req: express.Request, res: express.Response, next: express.N
 });
 
 const MAX_FILE_BYTES = 10 * 1024 * 1024; // 10 MB max per image or audio file
-const INLINE_IMAGE_MAX_BYTES = 1 * 1024 * 1024; // Inline images <= 1 MB; upload larger via Files API
-const INLINE_AUDIO_MAX_BYTES = 512 * 1024; // Inline audio <= 512 KB; upload larger via Files API
-const INLINE_FALLBACK_MAX_BYTES = 2 * 1024 * 1024; // Only fall back to inline base64 if <= 2 MB
 const REMOTE_FETCH_TIMEOUT_MS = 15_000;
 const REMOTE_CACHE_TTL_MS = 15 * 60 * 1000;
 const REMOTE_CACHE_MAX_ENTRIES = 12;
-const GEMINI_FILE_CACHE_TTL_MS = 40 * 60 * 1000;
-const GEMINI_FILE_CACHE_MAX_ENTRIES = 12;
-const GEMINI_FILE_POLL_INTERVAL_MS = 800;
-const GEMINI_FILE_MAX_WAIT_MS = 25_000;
 const PRIMARY_FIRST_TOKEN_TIMEOUT_MS = 60_000;
 const PRIMARY_TOTAL_TIMEOUT_MS = 120_000;
 const FALLBACK_FIRST_TOKEN_TIMEOUT_MS = 25_000;
@@ -204,138 +197,22 @@ async function resolveBase64(
   return { base64: rawBase64, bytes };
 }
 
-interface CachedGeminiFile {
-  uri: string;
-  name: string;
-  mimeType: string;
-  expiresAt: number;
-}
-
-const geminiFileUriCache = new Map<string, CachedGeminiFile>();
-
-function pruneGeminiFileCache(): void {
-  const now = Date.now();
-  for (const [key, entry] of geminiFileUriCache.entries()) {
-    if (entry.expiresAt <= now) {
-      geminiFileUriCache.delete(key);
-    }
-  }
-  while (geminiFileUriCache.size >= GEMINI_FILE_CACHE_MAX_ENTRIES) {
-    const oldestKey = geminiFileUriCache.keys().next().value;
-    if (oldestKey === undefined) break;
-    geminiFileUriCache.delete(oldestKey);
-  }
-}
-
-async function uploadToGeminiFilesApi(
-  client: GoogleGenAI,
-  base64Data: string,
-  mimeType: string,
-  cacheKey: string | null,
-  signal?: AbortSignal
-): Promise<{ uri: string; name: string; mimeType: string; isTemporary: boolean }> {
-  if (cacheKey) {
-    const cached = geminiFileUriCache.get(cacheKey);
-    if (cached && cached.expiresAt > Date.now()) {
-      geminiFileUriCache.delete(cacheKey);
-      geminiFileUriCache.set(cacheKey, cached);
-      return {
-        uri: cached.uri,
-        name: cached.name,
-        mimeType: cached.mimeType,
-        isTemporary: false,
-      };
-    }
-  }
-
-  const buffer = Buffer.from(base64Data, "base64");
-  const blob = new Blob([buffer], { type: mimeType });
-
-  const uploaded = await client.files.upload({
-    file: blob,
-    config: { mimeType },
-  });
-
-  if (!uploaded?.uri) {
-    throw new Error("File upload succeeded but no file URI was returned.");
-  }
-
-  let fileState = uploaded.state;
-  const fileName = uploaded.name || "";
-  const deadline = Date.now() + GEMINI_FILE_MAX_WAIT_MS;
-
-  while (fileState === "PROCESSING" && fileName) {
-    if (signal?.aborted) {
-      client.files.delete({ name: fileName }).catch(() => {});
-      throw new DOMException("Client aborted request", "AbortError");
-    }
-    if (Date.now() > deadline) {
-      client.files.delete({ name: fileName }).catch(() => {});
-      throw new Error("Timed out preparing uploaded audio file for analysis.");
-    }
-    await new Promise((resolve) => setTimeout(resolve, GEMINI_FILE_POLL_INTERVAL_MS));
-    const status = await client.files.get({ name: fileName });
-    fileState = status?.state;
-    if (fileState === "FAILED") {
-      client.files.delete({ name: fileName }).catch(() => {});
-      throw new Error("The analysis service could not process the uploaded media file.");
-    }
-  }
-
-  const resolvedMime = uploaded.mimeType || mimeType;
-  if (cacheKey && fileName) {
-    pruneGeminiFileCache();
-    geminiFileUriCache.set(cacheKey, {
-      uri: uploaded.uri,
-      name: fileName,
-      mimeType: resolvedMime,
-      expiresAt: Date.now() + GEMINI_FILE_CACHE_TTL_MS,
-    });
-    return {
-      uri: uploaded.uri,
-      name: fileName,
-      mimeType: resolvedMime,
-      isTemporary: false,
-    };
-  }
-
-  return {
-    uri: uploaded.uri,
-    name: fileName,
-    mimeType: resolvedMime,
-    isTemporary: Boolean(fileName),
-  };
-}
-
 function classifyAnalysisError(err: any): { message: string; retryable: boolean } {
-  const raw = String(err?.message || err || "");
-  const lower = raw.toLowerCase();
-  const statusCode = err?.status ?? err?.statusCode;
-
-  if (
-    err instanceof PayloadTooLargeError ||
-    statusCode === 413 ||
-    err?.type === "entity.too.large" ||
-    lower.includes("payload too large") ||
-    lower.includes("request entity too large") ||
-    /\b413\b/.test(raw)
-  ) {
-    const cleanMsg =
-      err instanceof PayloadTooLargeError
-        ? err.message
-        : "The uploaded sheet music or audio file is too large for the analysis service. Please try a shorter or compressed audio clip (under 10 MB).";
+  if (err instanceof PayloadTooLargeError || err?.status === 413) {
     return {
-      message: cleanMsg,
+      message: err.message || "Uploaded file exceeds the 10 MB maximum size limit.",
       retryable: false,
     };
   }
-  if (lower.includes("api key") || lower.includes("permission") || statusCode === 403 || /\b403\b/.test(raw)) {
+  const raw = String(err?.message || err || "");
+  const lower = raw.toLowerCase();
+  if (lower.includes("api key") || lower.includes("permission") || lower.includes("403")) {
     return {
       message: "Analysis service authentication failed. Please check server configuration.",
       retryable: false,
     };
   }
-  if (lower.includes("quota") || lower.includes("rate limit") || statusCode === 429 || /\b429\b/.test(raw)) {
+  if (lower.includes("quota") || lower.includes("rate limit") || lower.includes("429")) {
     return {
       message: "The analysis service is temporarily busy due to high demand. Please try again in a moment.",
       retryable: true,
@@ -347,21 +224,12 @@ function classifyAnalysisError(err: any): { message: string; retryable: boolean 
       retryable: true,
     };
   }
-  if (lower.includes("unsupported") || lower.includes("invalid") || statusCode === 400 || /\b400\b/.test(raw)) {
+  if (lower.includes("unsupported") || lower.includes("invalid") || lower.includes("400")) {
     return {
       message: "The uploaded image or audio format could not be processed. Please try PNG/JPG sheet music or MP3/WAV audio.",
       retryable: false,
     };
   }
-
-  // Never leak raw HTML error pages from proxies into the UI
-  if (lower.includes("<!doctype") || lower.includes("<html")) {
-    return {
-      message: "The analysis service returned an unexpected error. Please try again in a moment.",
-      retryable: true,
-    };
-  }
-
   return {
     message: raw || "An error occurred during score analysis. Please try again.",
     retryable: true,
@@ -456,10 +324,6 @@ app.post("/api/analyze", async (req, res) => {
     res.write(": ping\n\n");
   }, SSE_HEARTBEAT_MS);
 
-  const tempGeminiFileNames: string[] = [];
-  const usedCachedFileKeys: string[] = [];
-  let clientInstance: GoogleGenAI | null = null;
-
   try {
     const needsRemoteFetch = isRemoteUrl(image) || (hasAudio && isRemoteUrl(audio));
     if (needsRemoteFetch) {
@@ -471,11 +335,7 @@ app.post("/api/analyze", async (req, res) => {
       });
     }
 
-    const client = getGeminiClient();
-    clientInstance = client;
-
-    const imageCacheKey = isRemoteUrl(image) ? normalizeAssetUrl(image) : null;
-    const { base64: cleanImageBase64, bytes: imageBytes } = await resolveBase64(
+    const { base64: cleanImageBase64 } = await resolveBase64(
       image,
       "sheet music image",
       requestAbortController.signal
@@ -484,104 +344,27 @@ app.post("/api/analyze", async (req, res) => {
 
     if (clientAborted) return;
 
-    const input: any[] = [];
-
-    if (imageBytes > INLINE_IMAGE_MAX_BYTES) {
-      sendEvent("stage", {
-        stage: "fetching",
-        message: "Uploading sheet music for detailed analysis...",
-      });
-      try {
-        const uploadedImage = await uploadToGeminiFilesApi(
-          client,
-          cleanImageBase64,
-          cleanImageMime,
-          imageCacheKey,
-          requestAbortController.signal
-        );
-        if (uploadedImage.isTemporary && uploadedImage.name) {
-          tempGeminiFileNames.push(uploadedImage.name);
-        } else if (imageCacheKey) {
-          usedCachedFileKeys.push(imageCacheKey);
-        }
-        input.push({
-          type: "image",
-          mime_type: uploadedImage.mimeType,
-          uri: uploadedImage.uri,
-        });
-      } catch (uploadErr: any) {
-        if (clientAborted || uploadErr?.name === "AbortError") return;
-        if (imageBytes <= INLINE_FALLBACK_MAX_BYTES) {
-          console.warn("Image Files API upload failed, falling back to inline base64:", uploadErr);
-          input.push({
-            type: "image",
-            mime_type: cleanImageMime,
-            data: cleanImageBase64,
-          });
-        } else {
-          throw uploadErr;
-        }
-      }
-    } else {
-      input.push({
+    const input: any[] = [
+      {
         type: "image",
         mime_type: cleanImageMime,
         data: cleanImageBase64,
-      });
-    }
+      },
+    ];
 
     if (hasAudio) {
-      const audioCacheKey = isRemoteUrl(audio) ? normalizeAssetUrl(audio) : null;
-      const { base64: cleanAudioBase64, bytes: audioBytes } = await resolveBase64(
+      const { base64: cleanAudioBase64 } = await resolveBase64(
         audio,
         "audio",
         requestAbortController.signal
       );
       const cleanAudioMime = sanitizeMimeType(audioMimeType);
       if (cleanAudioBase64 && cleanAudioMime) {
-        if (audioBytes > INLINE_AUDIO_MAX_BYTES) {
-          sendEvent("stage", {
-            stage: "fetching",
-            message: "Uploading audio for detailed analysis...",
-          });
-          try {
-            const uploadedAudio = await uploadToGeminiFilesApi(
-              client,
-              cleanAudioBase64,
-              cleanAudioMime,
-              audioCacheKey,
-              requestAbortController.signal
-            );
-            if (uploadedAudio.isTemporary && uploadedAudio.name) {
-              tempGeminiFileNames.push(uploadedAudio.name);
-            } else if (audioCacheKey) {
-              usedCachedFileKeys.push(audioCacheKey);
-            }
-            input.push({
-              type: "audio",
-              mime_type: uploadedAudio.mimeType,
-              uri: uploadedAudio.uri,
-            });
-          } catch (uploadErr: any) {
-            if (clientAborted || uploadErr?.name === "AbortError") return;
-            if (audioBytes <= INLINE_FALLBACK_MAX_BYTES) {
-              console.warn("Audio Files API upload failed, falling back to inline base64:", uploadErr);
-              input.push({
-                type: "audio",
-                mime_type: cleanAudioMime,
-                data: cleanAudioBase64,
-              });
-            } else {
-              throw uploadErr;
-            }
-          }
-        } else {
-          input.push({
-            type: "audio",
-            mime_type: cleanAudioMime,
-            data: cleanAudioBase64,
-          });
-        }
+        input.push({
+          type: "audio",
+          mime_type: cleanAudioMime,
+          data: cleanAudioBase64,
+        });
       }
     }
 
@@ -678,6 +461,8 @@ ${hasAudio ? `
 ERROR HANDLING:
 If the uploaded image is unreadable, blurred, or unrelated to musical notation, output EXACTLY the following message containing no other text:
 Unable to analyze: The uploaded image is unreadable, blurred, or does not contain standard musical notation. Please upload a clear photo of piano sheet music.`;
+
+    const client = getGeminiClient();
 
     sendEvent("stage", {
       stage: "analyzing",
@@ -872,22 +657,10 @@ Unable to analyze: The uploaded image is unreadable, blurred, or does not contai
     sendEvent("done", { modelUsed, fallbackUsed });
   } catch (err: any) {
     if (clientAborted) return;
-    // Evict cached sample file URIs if the upstream error suggests an expired/missing file
-    const errText = String(err?.message || "").toLowerCase();
-    if (usedCachedFileKeys.length > 0 && (errText.includes("not found") || errText.includes("expired") || errText.includes("404"))) {
-      for (const key of usedCachedFileKeys) {
-        geminiFileUriCache.delete(key);
-      }
-    }
     console.error("AI Analysis Error:", err);
     const classified = classifyAnalysisError(err);
     sendEvent("error", classified);
   } finally {
-    if (clientInstance && tempGeminiFileNames.length > 0) {
-      for (const fileName of tempGeminiFileNames) {
-        clientInstance.files.delete({ name: fileName }).catch(() => {});
-      }
-    }
     clearInterval(heartbeatTimer);
     res.off("close", onResClose);
     if (!res.writableEnded) {
